@@ -110,7 +110,13 @@ pub fn real_pointer() -> ((i32, i32), Vec<&'static str>) {
     ((p.x, p.y), keys.iter().filter(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0).map(|k| k.1).collect())
 }
 
-/// How long neither mouse nor keyboard has been touched.
+/// Whether a button of the mouse is down, other than these.
+pub fn real_buttons_held(but: &[Button]) -> bool {
+    let all = [(Button::Left, VK_LBUTTON), (Button::Right, VK_RBUTTON), (Button::Middle, VK_MBUTTON)];
+    all.iter().any(|(b, k)| !but.contains(b) && unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+}
+
+/// How long neither mouse nor keyboard has been touched. A movement of the mouse counts, too.
 pub fn real_untouched() -> Duration {
     let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     match unsafe { GetLastInputInfo(&mut i) }.as_bool() {
@@ -269,8 +275,7 @@ impl InputSink for RealInput {
     }
 
     fn buttons_held(&self) -> bool {
-        let all = [(Button::Left, VK_LBUTTON), (Button::Right, VK_RBUTTON), (Button::Middle, VK_MBUTTON)];
-        all.iter().any(|(b, k)| !self.buttons.contains(b) && unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+        real_buttons_held(&self.buttons)
     }
 
     fn release_but(&mut self, keys: &[u16], button: Option<Button>) {
