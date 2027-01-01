@@ -74,7 +74,7 @@ async fn a_form_a_message_or_a_request() {
 #[tokio::test]
 async fn why_it_cannot_hear() {
     let why = async |reply: Box<dyn Fn(&Asked) -> Reply + Send + Sync>| went("/v1", "some-asr", reply).await.0.unwrap_err();
-    assert_eq!(why(Box::new(|_| says(401, json!({"error": "bad key"})))).await, Refusal::Key);
+    assert_eq!(why(Box::new(|_| says(401, json!({"error": "bad key: sk-test"})))).await, Refusal::Key("bad key: [key]".into()));
     assert_eq!(why(Box::new(|_| says(402, json!({})))).await, Refusal::Money);
     assert_eq!(why(Box::new(|_| nothing())).await, Refusal::NotAnApi);
     assert_eq!(why(Box::new(|_| (200, "text/html", "<html></html>".into()))).await, Refusal::NotAnApi);
@@ -179,4 +179,69 @@ fn windows_reads_the_sentence() {
         assert!(crate::transcriber::speaks(&s.sound) && s.sound.len() < 8 * RATE as usize, "{}", s.sound.len());
         println!("{lang:?}: {} {} ms", s.text, s.sound.len() * 1000 / RATE as usize);
     }
+}
+
+#[test]
+fn the_token_plan_has_a_place_of_its_own() {
+    let of = |a: &str, m: &str| places(a, m).unwrap();
+    let native = "https://token-plan.maas.qianwenaiapi.com/api/v1/services/aigc/multimodal-generation/generation";
+    let base = "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1";
+    let upper = "HTTPS://TOKEN-PLAN.MAAS.QIANWENAIAPI.COM/compatible-mode/v1/";
+    for written in [base.into(), upper.into(), native.into(), format!("{native}/"), format!("{base}/"), format!("{base}?x=1")] {
+        assert_eq!(of(&written, "qwen-audio-3.0-asr-flash"), [(Way::QwenNative, native.into())], "{written}");
+    }
+    assert_eq!(of(base, " Qwen-Audio-3.0-ASR-Flash ")[0], (Way::QwenNative, native.into()));
+    // another model there, or the same model elsewhere: nothing changes for them
+    assert!(of(base, "other-asr").iter().all(|(w, _)| *w != Way::QwenNative));
+    assert!(of("https://api.siliconflow.cn/v1", "qwen-audio-3.0-asr-flash").iter().all(|(w, _)| *w != Way::QwenNative));
+}
+
+#[tokio::test]
+async fn the_token_plan_is_asked_with_the_recording_in_json() {
+    let answer = json!({"output": {"text": " 请帮我打开记事本。 "}, "text": "请帮我打开记事本。", "usage": {"duration": 2}});
+    let (url, got) = service(move |_| says(200, answer.clone())).await;
+    let address = format!("{url}/api/v1/services/aigc/multimodal-generation/generation");
+    let auth = HeaderValue::from_static("Bearer sk-test");
+    let http = crate::vision::client().unwrap();
+    let (text, _) = one(&http, Way::QwenNative, &address, "qwen-audio-3.0-asr-flash", Some(&auth), &[], &hi().sound).await.unwrap();
+    assert_eq!(text, "请帮我打开记事本。");
+    let got = got.lock().unwrap();
+    assert_eq!(got.len(), 1, "only its own place is asked");
+    let a = &got[0];
+    assert_eq!(a.path, "/api/v1/services/aigc/multimodal-generation/generation");
+    assert!(a.head.contains("authorization: bearer sk-test") && a.head.contains("content-type: application/json"), "{}", a.head);
+    assert_eq!(a.body["model"], "qwen-audio-3.0-asr-flash");
+    assert!(a.body["messages"].is_null() && a.body["stream"].is_null(), "not the OpenAI question");
+    let part = &a.body["input"]["messages"][0]["content"][0];
+    assert_eq!(part["type"], "input_audio");
+    let data = part["input_audio"]["data"].as_str().unwrap();
+    let wav = BASE64.decode(data.strip_prefix("data:audio/wav;base64,").expect("a data URL")).unwrap();
+    assert_eq!((u32::from_le_bytes(wav[24..28].try_into().unwrap()), (wav.len() - 44) / 2 / 160), (PLAIN_RATE, 100));
+    assert_eq!(a.body["parameters"]["format"], "wav");
+    assert_eq!(a.body["parameters"]["sample_rate"], 16000);
+    assert_eq!(a.body["parameters"]["language_hints"], json!(["zh", "en"]));
+    // what the user has set as likely spoken goes along instead
+    let (url, got) = service(|_| says(200, json!({"output": {"text": "请帮我打开记事本。"}}))).await;
+    let address = format!("{url}/api/v1/services/aigc/multimodal-generation/generation");
+    one(&http, Way::QwenNative, &address, "qwen-audio-3.0-asr-flash", Some(&auth), &["zh".to_string()], &hi().sound).await.unwrap();
+    assert_eq!(got.lock().unwrap()[0].body["parameters"]["language_hints"], json!(["zh"]));
+}
+
+#[test]
+fn the_words_of_the_token_plan() {
+    assert_eq!(words(&json!({"output": {"text": " 请帮我打开记事本。 "}, "text": "别的", "usage": {"duration": 2}})).unwrap(), "请帮我打开记事本。");
+    assert_eq!(words(&json!({"text": " 请帮我打开记事本。 ", "usage": {"duration": 2}})).unwrap(), "请帮我打开记事本。");
+    assert_eq!(words(&json!({"output": {"text": "   "}, "text": "请帮我打开记事本。"})).unwrap(), "请帮我打开记事本。");
+    assert_eq!(words(&json!({"output": {}, "usage": {"duration": 1}})), None);
+}
+
+#[test]
+fn a_native_heard_is_kept_and_the_old_ones_still_read() {
+    let h = Heard { address: "https://token-plan.maas.qianwenaiapi.com/api/v1/services/aigc/multimodal-generation/generation".into(), way: Way::QwenNative, ms: 300 };
+    let v = serde_json::to_value(&h).unwrap();
+    assert_eq!(v["way"], "qwen_native");
+    assert_eq!(serde_json::from_value::<Heard>(v).unwrap(), h);
+    assert!(h.open("qwen-audio-3.0-asr-flash").is_none(), "no line there");
+    let old: Heard = serde_json::from_str(r#"{"address":"https://x.com/v1/audio/transcriptions","way":"form","ms":120}"#).unwrap();
+    assert_eq!(old.way, Way::Form);
 }

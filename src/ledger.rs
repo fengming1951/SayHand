@@ -10,10 +10,8 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Live by the minute: only listening, and also watching. A session that watches costs at least 15 seconds.
+/// GPT Live, by the minute.
 pub const LIVE_PER_MIN: f64 = 0.05;
-pub const WATCH_PER_MIN: f64 = 0.07;
-pub const WATCH_LEAST_S: f64 = 15.0;
 
 /// USD per 1M tokens, standard tier: input, cached input, cache write, output. None: the program does not know this model.
 pub fn known(model: &str) -> Option<[f64; 4]> {

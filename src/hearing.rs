@@ -1,9 +1,9 @@
 //! Transcription by a service nobody here knows. The user enters an address, a key and a model; how this service wants to be told what was said
 //! is found out by trying, with a sentence that Windows reads aloud, so that it is known what has to come back.
 //!
-//! There are five ways. A form with the recording in it is by far the most common one (OpenAI, Groq, SiliconFlow, whisper on this computer).
-//! Some have their model for speech answer in a chat, which is also how any model that can listen may be used. And two let the sound come while
-//! it is still being said.
+//! There are six ways. A form with the recording in it is by far the most common one (OpenAI, Groq, SiliconFlow, whisper on this computer).
+//! Some have their model for speech answer in a chat, which is also how any model that can listen may be used. One writes the recording into a
+//! question of its own (Qwen on the Token Plan). And two let the sound come while it is still being said.
 use crate::audio::{self, RATE};
 use crate::auth::Auth;
 use crate::config::Lang;
@@ -13,7 +13,7 @@ use crate::offers::{alike, models};
 use crate::probe::{Refusal, keep_in, kept_in, meaning, seconds};
 use crate::transcriber::{self, wav};
 use crate::ui::t;
-use crate::wire::{self, BadAddress};
+use crate::wire::{self, BadAddress, Talk};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -44,6 +44,8 @@ pub enum Way {
     Line,
     /// Over an open line, as Alibaba has it.
     AliLine,
+    /// The recording in a question of its own, as Qwen on the Token Plan has it.
+    QwenNative,
 }
 
 /// What was found out about the service.
@@ -87,6 +89,10 @@ pub fn kept(url: &str, model: &str) -> Option<Heard> {
 const FORM: &str = "audio/transcriptions";
 const CHAT: &str = "chat/completions";
 const LINE: &str = "realtime";
+/// Qwen on the Token Plan: only this host together with this model goes to its own place.
+const QWEN_HOST: &str = "token-plan.maas.qianwenaiapi.com";
+const QWEN_ASR: &str = "qwen-audio-3.0-asr-flash";
+const QWEN_GENERATION: &str = "api/v1/services/aigc/multimodal-generation/generation";
 
 /// Where a service may have to be asked, and how, the likeliest first.
 fn places(written: &str, model: &str) -> Result<Vec<(Way, String)>, BadAddress> {
@@ -100,6 +106,10 @@ fn places(written: &str, model: &str) -> Result<Vec<(Way, String)>, BadAddress> 
     let bare = said.map_or(plain, |p| full.trim_end_matches(p));
     let (base, _) = wire::base(bare)?;
     let host = base.host_str().unwrap_or("").to_string();
+    // Qwen on the Token Plan has a place of its own; only this model goes there, and nothing else is tried
+    if host.eq_ignore_ascii_case(QWEN_HOST) && model.trim().eq_ignore_ascii_case(QWEN_ASR) {
+        return Ok(vec![(Way::QwenNative, format!("{}/{QWEN_GENERATION}", base.origin().ascii_serialization()))]);
+    }
     let ali = host.ends_with("aliyuncs.com");
     let roots = wire::roots(&base);
     let under = |way: Way, path: &str| roots.iter().map(|r| (way, wire::under(r, path))).collect::<Vec<_>>();
@@ -142,10 +152,11 @@ const WRITE_DOWN: &str = "把这段录音里说的话逐字写下来。只写说
 /// Status and body of what came back.
 pub type Came = (reqwest::StatusCode, String);
 
-/// Ask once. `sound` is as it comes from the microphone.
-pub async fn ask(http: &reqwest::Client, way: Way, address: &str, model: &str, auth: Option<&HeaderValue>, sound: &[i16]) -> Result<Came> {
+/// Ask once. `sound` is as it comes from the microphone. `languages`: what is likely to be spoken; empty: zh and en.
+pub async fn ask(http: &reqwest::Client, way: Way, address: &str, model: &str, auth: Option<&HeaderValue>, languages: &[String], sound: &[i16]) -> Result<Came> {
     let file = wav(&audio::at_rate(sound, PLAIN_RATE), PLAIN_RATE);
-    let mut r = http.post(address);
+    // every recording stands for itself
+    let mut r = http.post(address).headers(Talk::begin().papers(address));
     if let Some(a) = auth {
         r = r.header("Authorization", a);
     }
@@ -159,6 +170,14 @@ pub async fn ask(http: &reqwest::Client, way: Way, address: &str, model: &str, a
             let sound = json!({"type": "input_audio", "input_audio": {"data": BASE64.encode(file), "format": "wav"}});
             r.json(&json!({"model": model, "stream": false, "messages": [{"role": "user", "content": [{"type": "text", "text": WRITE_DOWN}, sound]}]}))
         }
+        Way::QwenNative => {
+            let data = format!("data:audio/wav;base64,{}", BASE64.encode(file));
+            let mut hints: Vec<&str> = languages.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+            if hints.is_empty() {
+                hints = vec!["zh", "en"];
+            }
+            r.json(&json!({"model": model, "input": {"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": data}}]}]}, "parameters": {"format": "wav", "sample_rate": PLAIN_RATE, "language_hints": hints}}))
+        }
         Way::Line | Way::AliLine => anyhow::bail!("a line is no question"),
     };
     let r = r.send().await?;
@@ -169,7 +188,9 @@ pub async fn ask(http: &reqwest::Client, way: Way, address: &str, model: &str, a
 pub fn words(answer: &Value) -> Option<String> {
     let content = &answer["choices"][0]["message"]["content"];
     let parts = || Some(content.as_array()?.iter().filter_map(|p| p["text"].as_str()).collect::<String>());
-    let text = answer["text"].as_str().or(content.as_str()).map(String::from).or_else(parts).or_else(|| answer["result"]["text"].as_str().map(String::from));
+    // Qwen on the Token Plan puts the words in output.text, and at the top level too
+    let native = answer["output"]["text"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let text = native.or(answer["text"].as_str()).or(content.as_str()).map(String::from).or_else(parts).or_else(|| answer["result"]["text"].as_str().map(String::from));
     // whoever has heard nothing may say so without a text
     let empty = || answer["choices"][0]["message"].is_object().then(String::new);
     Some(crate::wire::without_thoughts(&text.or_else(empty)?).trim().into())
@@ -212,6 +233,7 @@ impl Open {
     pub fn request(&self, auth: Option<&HeaderValue>) -> Result<Request> {
         let more = if self.way == Way::AliLine { format!("model={}", self.model.trim()) } else { "intent=transcription".into() };
         let mut r = format!("{}?{more}", self.address).into_client_request()?;
+        r.headers_mut().extend(Talk::begin().papers(&self.address));
         if let Some(a) = auth {
             r.headers_mut().insert("Authorization", a.clone());
         }
@@ -370,11 +392,12 @@ async fn tried(http: &reqwest::Client, written: &str, model: &str, auth: Option<
     };
     let redact = |r: Refusal| match (r, auth) {
         (Refusal::Other(e), Some(a)) => Refusal::Other(a.redact(&e)),
+        (Refusal::Key(e), Some(a)) => Refusal::Key(a.redact(&e)),
         (r, _) => r,
     };
     let mut worst = Refusal::NotAnApi;
     for (way, address) in places(written, model).map_err(Refusal::Address)? {
-        let went = tokio::time::timeout(PATIENCE, one(http, way, &address, model, header.as_ref(), &s.sound)).await;
+        let went = tokio::time::timeout(PATIENCE, one(http, way, &address, model, header.as_ref(), &[], &s.sound)).await;
         let r = match went.unwrap_or_else(|_| Err(Refusal::Other(t("回答超时", "the answer took too long").into()))) {
             Ok((text, ms)) if s.text.is_empty() || same(s.text, &text) => return Ok(Heard { address, way, ms }),
             Ok(_) => Refusal::Deaf,
@@ -396,14 +419,14 @@ async fn tried(http: &reqwest::Client, written: &str, model: &str, auth: Option<
 }
 
 /// The words, and how long they took.
-async fn one(http: &reqwest::Client, way: Way, address: &str, model: &str, auth: Option<&HeaderValue>, sound: &[i16]) -> Result<(String, u64), Refusal> {
+async fn one(http: &reqwest::Client, way: Way, address: &str, model: &str, auth: Option<&HeaderValue>, languages: &[String], sound: &[i16]) -> Result<(String, u64), Refusal> {
     if matches!(way, Way::Line | Way::AliLine) {
         return Open { way, address: address.into(), model: model.into() }.say(auth, sound).await;
     }
     let t0 = Instant::now();
     let mut again = true;
     loop {
-        let (status, text) = match ask(http, way, address, model, auth, sound).await {
+        let (status, text) = match ask(http, way, address, model, auth, languages, sound).await {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect()) => return Err(Refusal::Unreachable),
             Err(e) => return Err(Refusal::Other(format!("{e:#}"))),

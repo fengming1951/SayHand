@@ -57,7 +57,8 @@ fn no_contents(s: &str) -> String {
 }
 
 struct Out {
-    file: File,
+    /// None: nothing is kept.
+    file: Option<File>,
     dir: PathBuf,
     /// The name without its ending.
     stem: String,
@@ -86,10 +87,13 @@ impl Out {
     }
 
     fn write(&mut self, line: &str) {
+        if self.file.is_none() {
+            return;
+        }
         if self.written > 0 && self.written + line.len() as u64 > self.most {
             self.part += 1;
             match File::create(self.dir.join(self.name())) {
-                Ok(f) => (self.file, self.written) = (f, 0),
+                Ok(f) => (self.file, self.written) = (Some(f), 0),
                 Err(_) => self.part -= 1,
             }
             self.tidy();
@@ -97,7 +101,7 @@ impl Out {
             self.tidy();
         }
         self.written += line.len() as u64;
-        let _ = self.file.write_all(line.as_bytes());
+        let _ = self.file.as_mut().map(|f| f.write_all(line.as_bytes()));
     }
 
     /// In the background: the main loop writes the log, and must not wait for the disk.
@@ -116,8 +120,17 @@ impl Log {
         std::fs::create_dir_all(dir)?;
         let stem = format!("run-{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), std::process::id());
         let file = File::create(dir.join(format!("{stem}.jsonl")))?;
+        Ok(Self::to(Some(file), dir, stem, text))
+    }
+
+    /// Nothing is kept of what it is told.
+    pub fn none() -> Self {
+        Self::to(None, Path::new(""), String::new(), false)
+    }
+
+    fn to(file: Option<File>, dir: &Path, stem: String, text: bool) -> Self {
         let out = Out { file, dir: dir.into(), stem, part: 1, written: 0, most: PART, keep_days: 0, max_total: 0, tidied: Instant::now() };
-        Ok(Self { out: Arc::new(Mutex::new(out)), t0: Instant::now(), audio0: Arc::default(), text, thoughts: false })
+        Self { out: Arc::new(Mutex::new(out)), t0: Instant::now(), audio0: Arc::default(), text, thoughts: false }
     }
 
     /// As the settings say.

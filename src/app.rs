@@ -3,10 +3,12 @@
 //! beginning, so the user never has to restart anything.
 use crate::accounts::{self, Accounts};
 use crate::agent::Ev;
-use crate::ball::{Ball, Engine, Wish};
+use crate::ball::{Ball, Engine, Slot, Wish};
+use crate::carry;
 use crate::config::Config;
 use crate::console_input::Typed;
 use crate::input_hook::GuardEv;
+use crate::newest;
 use crate::overlay::{Press, StopButton};
 use crate::prompts::{Home, read_text};
 use crate::trouble::{Cure, Trouble};
@@ -224,6 +226,8 @@ impl App {
         *self.work.lock().unwrap() = None;
         *self.face.lock().unwrap() = Face::default();
         self.buttons.set_all(vec![]);
+        // the hook that knew about it is gone
+        self.buttons.hand_at(None);
         self.refresh_tray();
     }
 
@@ -267,6 +271,8 @@ impl App {
     fn wish(self: &Arc<Self>, w: Wish) {
         match w {
             Wish::Line(l) => self.send(Ev::Typed(Typed::Line(l))),
+            // the same as if they had pressed the ball for it
+            Wish::Writes => self.send(Ev::Guard(GuardEv::Front(Press::Ball))),
             Wish::Press(Press::Menu) => self.menu(),
             Wish::Mend(x) => match x.cure() {
                 Some(Cure::Settings) => self.settings(self.accounts().page_about(x)),
@@ -275,7 +281,7 @@ impl App {
             },
             Wish::Press(Press::Mend) => self.pause(false),
             Wish::Press(Press::Hide) => self.dismiss(),
-            Wish::Press(_) => {}
+            Wish::Press(_) | Wish::Place(_) => {}
         }
     }
 }
@@ -305,7 +311,14 @@ async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
         accounts::fit(&mut cfg);
         ui::speak(cfg.lang());
         home.prepare_for(&cfg.provider.name, cfg.provider.api)?;
-        let prompts = home.prompts(&cfg.provider.name, cfg.provider.api)?;
+        if let Some(said) = home.replace_outdated(&cfg.provider.name, cfg.provider.api)? {
+            ui::note(&said);
+        }
+        let prompts = home.prompts(&cfg)?;
+        // this works, so the next version may begin with it. If it cannot be kept, that is no reason not to work
+        if let Err(e) = carry::keep(&home) {
+            println!("设置没有备份：{e:#}");
+        }
         Ok((cfg, prompts))
     };
     let (cfg, prompts) = match made() {
@@ -428,11 +441,15 @@ pub fn start(guide: bool) -> Result<()> {
         return Ok(());
     }
     let home = Home::of_the_program()?;
-    home.prepare()?;
+    carry::begin(&home)?;
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let (orders, orders_rx) = unbounded_channel();
     let (buttons, wishes) = (StopButton::default(), orders.clone());
-    let ball = Ball::start(buttons.clone(), move |w| drop(wishes.send(Order::Wish(w))))?;
+    let ball = Ball::start(buttons.clone(), Slot::kept(), move |w| match w {
+        // also while there is no work that could hear of it
+        Wish::Place(p) => p.keep(),
+        w => drop(wishes.send(Order::Wish(w))),
+    })?;
     let app = Arc::new(App {
         ball,
         buttons,
@@ -453,6 +470,8 @@ pub fn start(guide: bool) -> Result<()> {
     app.speak();
     *app.read.lock().unwrap() = read_text(&app.accounts().0.settings()).unwrap_or_default();
     runtime.spawn(reread(app.clone()));
+    let asks = app.clone();
+    runtime.spawn(newest::watch(move || asks.accounts().checks_updates(), settings_window::refresh));
     let ears = Arc::downgrade(&app);
     ui::set_front(move |f| {
         if let Some(app) = ears.upgrade() {

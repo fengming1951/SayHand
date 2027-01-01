@@ -17,6 +17,12 @@ pub trait Pointer: Send + Sync {
     fn at(&self, x: i32, y: i32);
     /// Show that something is being clicked here.
     fn press(&self);
+    /// It flies there and is the ball that writes a text from then on, which is drawn elsewhere.
+    fn lend(&self, _: i32, _: i32) {}
+    /// It is a pointer again, from here on.
+    fn back(&self, x: i32, y: i32) {
+        self.at(x, y);
+    }
     /// A task is going on: it stays where it is, also when there is nothing to do for a while.
     fn stay(&self) {}
     /// Nothing to do any more: it goes.
@@ -47,6 +53,9 @@ pub enum Press {
     No,
     /// The ball itself, or the words beside it: the user wants to type.
     Ball,
+    /// The mouse button went down on it. What is meant is known only when it goes up: that was a press, or it was moved and is let go here.
+    Grab,
+    Drop,
     /// The same with the right mouse button: what else there is.
     Menu,
     /// The button beside a trouble that makes it go away.
@@ -60,9 +69,10 @@ pub enum Press {
 }
 
 /// Where the buttons are (x0, y0, x1, y1 on the desktop) while there are any, those on top first. What they are on lets clicks through,
-/// so it is the mouse hook that finds out whether the user means it.
+/// so it is the mouse hook that finds out whether the user means it. The other way round it says where the user's own mouse is, which is not
+/// where the pointer of the system is while that is on loan.
 #[derive(Clone, Default)]
-pub struct StopButton(Arc<Mutex<Vec<(Press, [i32; 4])>>>);
+pub struct StopButton(Arc<Mutex<Vec<(Press, [i32; 4])>>>, Arc<Mutex<Option<(i32, i32)>>>, Arc<Mutex<Option<Instant>>>);
 
 impl StopButton {
     /// Only the one that stops.
@@ -72,6 +82,24 @@ impl StopButton {
 
     pub fn set_all(&self, all: Vec<(Press, [i32; 4])>) {
         *self.0.lock().unwrap() = all;
+    }
+
+    pub fn hand_at(&self, at: Option<(i32, i32)>) {
+        *self.1.lock().unwrap() = at;
+    }
+
+    /// None as long as the hook has not seen it move.
+    pub fn hand(&self) -> Option<(i32, i32)> {
+        *self.1.lock().unwrap()
+    }
+
+    /// Since when the user has seen that Tab means yes; None: it means what it always does.
+    pub fn asks(&self, since: Option<Instant>) {
+        *self.2.lock().unwrap() = since;
+    }
+
+    pub fn asked(&self) -> Option<Instant> {
+        *self.2.lock().unwrap()
     }
 
     /// Where what they are on ends.
@@ -101,9 +129,18 @@ pub struct Tip {
     now: Arc<Mutex<Place>>,
 }
 
+/// So long after the last thing it did it may be in the middle of something.
+const AT_WORK: Duration = Duration::from_millis(400);
+
 #[derive(Default)]
 struct Place {
     at: Option<(i32, i32)>,
+    /// It is seen here instead, at words that are being written or were. Nothing is ever pressed there.
+    beside: Option<(i32, i32)>,
+    /// It writes.
+    lent: bool,
+    /// When it last did something.
+    used: Option<Instant>,
     since: Option<Instant>,
     stays: bool,
 }
@@ -122,7 +159,7 @@ impl Tip {
     /// None while it is not on the screen.
     pub fn get(&self) -> Option<(i32, i32)> {
         let n = self.now.lock().unwrap();
-        n.at.filter(|_| n.since.is_some_and(|t| n.stays || t.elapsed() < self.rest))
+        n.beside.or(n.at).filter(|_| n.since.is_some_and(|t| n.stays || t.elapsed() < self.rest))
     }
 
     /// Where it was last, also if it has left the screen since.
@@ -133,9 +170,40 @@ impl Tip {
     pub fn at(&self, x: i32, y: i32) {
         {
             let mut n = self.now.lock().unwrap();
-            (n.at, n.since) = (Some((x, y)), Some(Instant::now()));
+            let now = Some(Instant::now());
+            (n.at, n.beside, n.lent, n.used, n.since) = (Some((x, y)), None, false, now, now);
         }
         self.pointer.at(x, y);
+    }
+
+    /// Go and write, unless there is something else to do with it: that always comes first.
+    pub fn lend(&self, (x, y): (i32, i32)) -> bool {
+        {
+            let mut n = self.now.lock().unwrap();
+            if n.used.is_some_and(|t| t.elapsed() < AT_WORK) {
+                return false;
+            }
+            (n.beside, n.lent, n.since) = (Some((x, y)), true, Some(Instant::now()));
+        }
+        self.pointer.lend(x, y);
+        true
+    }
+
+    /// It has written so far. False: it had to go, and the rest is written without it.
+    pub fn along(&self, at: (i32, i32)) -> bool {
+        let mut n = self.now.lock().unwrap();
+        if n.lent {
+            (n.beside, n.since) = (Some(at), Some(Instant::now()));
+        }
+        n.lent
+    }
+
+    /// Nothing more to write.
+    pub fn back(&self, (x, y): (i32, i32)) {
+        if self.along((x, y)) {
+            self.now.lock().unwrap().lent = false;
+            self.pointer.back(x, y);
+        }
     }
 
     pub fn press(&self) {
@@ -346,11 +414,22 @@ impl Drop for Window {
     }
 }
 
-/// The display with this point on it.
-pub fn display(at: (i32, i32)) -> [i32; 4] {
+fn monitor(at: (i32, i32)) -> MONITORINFO {
     let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST), &mut i) };
-    [i.rcMonitor.left, i.rcMonitor.top, i.rcMonitor.right, i.rcMonitor.bottom]
+    i
+}
+
+/// The display with this point on it.
+pub fn display(at: (i32, i32)) -> [i32; 4] {
+    let r = monitor(at).rcMonitor;
+    [r.left, r.top, r.right, r.bottom]
+}
+
+/// What the taskbar leaves of it: x, y, width, height.
+pub fn free_part(at: (i32, i32)) -> [i32; 4] {
+    let r = monitor(at).rcWork;
+    [r.left, r.top, r.right - r.left, r.bottom - r.top]
 }
 
 /// The scaling of the display with this point on it.

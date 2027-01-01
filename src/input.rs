@@ -55,6 +55,10 @@ pub trait InputSink: Send {
     fn start_menu_open(&self) -> bool {
         false
     }
+    /// No window of any program has the keyboard, only the desktop or the taskbar, or nothing at all.
+    fn nothing_in_front(&self) -> bool {
+        false
+    }
 }
 
 /// Lower-case path of the program that owns a window, or "".
@@ -74,6 +78,15 @@ fn program_of(w: HWND) -> String {
 pub fn real_start_menu_open() -> bool {
     let path = program_of(unsafe { GetForegroundWindow() });
     ["\\searchhost.exe", "\\startmenuexperiencehost.exe", "\\searchapp.exe"].iter().any(|e| path.ends_with(e))
+}
+
+/// Between two windows Windows gives the keyboard to one of these for a moment.
+fn real_nothing_in_front() -> bool {
+    let mut name = [0u16; 64];
+    let w = unsafe { GetForegroundWindow() };
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(w, &mut name) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&name[..n]);
+    w == HWND::default() || class == "ForegroundStaging" || crate::displays::spans_all(&class)
 }
 
 /// The window in front runs as administrator and we do not.
@@ -272,6 +285,10 @@ impl InputSink for RealInput {
 
     fn start_menu_open(&self) -> bool {
         real_start_menu_open()
+    }
+
+    fn nothing_in_front(&self) -> bool {
+        real_nothing_in_front()
     }
 
     fn buttons_held(&self) -> bool {

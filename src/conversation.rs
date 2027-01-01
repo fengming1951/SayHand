@@ -11,7 +11,8 @@
 use crate::auth::Auth;
 use crate::config::Provider;
 use crate::log::Log;
-use crate::wire::{Manner, Service};
+use crate::wire::{Manner, Service, Talk};
+use crate::vision::Events;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -112,7 +113,8 @@ struct State {
     turn: usize,
     /// What was said up to each of the last answers and with it, where the other side does not remember it: every piece as it is sent.
     /// Conversations that share a beginning share the pieces, for the pictures in them are large.
-    told: VecDeque<(String, Vec<Arc<str>>)>,
+    /// The conversation it belongs to is the same as that of the answer it went on from.
+    told: VecDeque<(String, Vec<Arc<str>>, Talk)>,
 }
 
 #[derive(Clone)]
@@ -332,17 +334,17 @@ impl Line {
         let (tx, events) = mpsc::unbounded_channel();
         let b = body.as_object_mut().context("请求格式错误")?;
         let (from, new) = (b.remove("previous_response_id"), b.remove("input"));
-        let (mut said, lane) = {
+        let (mut said, talk, lane) = {
             let mut s = self.state.lock().unwrap();
             if s.number != number {
                 bail!("之前的对话已失效");
             }
             s.turn += 1;
-            let before = match from.as_ref().and_then(Value::as_str) {
-                Some(id) => s.told.iter().find(|t| t.0 == id).context("之前的对话已失效")?.1.clone(),
-                None => vec![],
+            let (before, talk) = match from.as_ref().and_then(Value::as_str) {
+                Some(id) => s.told.iter().find(|t| t.0 == id).map(|t| (t.1.clone(), t.2.clone())).context("之前的对话已失效")?,
+                None => (vec![], Talk::begin()),
             };
-            (before, format!("lane-{}", s.turn))
+            (before, talk, format!("lane-{}", s.turn))
         };
         let manner = self.service.as_ref().map(|s| s.manner());
         let written = |as_: fn(&mut Value)| -> Vec<Arc<str>> {
@@ -362,10 +364,10 @@ impl Line {
             tokio::spawn(async move {
                 let went = async {
                     let auth = me.auth.header().await?;
-                    let mut answer = service.ask(&http, Some(&auth), |m| in_its_words(m, &body, &whole)).await?;
+                    let mut answer = service.ask(&http, Some(&auth), &talk, |m| in_its_words(m, &body, &whole)).await?;
                     while let Some(v) = answer.next().await? {
                         if v["type"] == "response.completed" {
-                            me.keep(number, &v["response"]["id"], service.manner().kept(&v["response"]["kept"]), std::mem::take(&mut said));
+                            me.keep(number, &v["response"]["id"], service.manner().kept(&v["response"]["kept"]), std::mem::take(&mut said), &talk);
                         }
                         // nobody waits for it any more: that also ends the request
                         if tx.send(v).is_err() {
@@ -387,20 +389,15 @@ impl Line {
                 if !r.status().is_success() {
                     bail!("HTTP {}: {}", r.status(), r.text().await.unwrap_or_default().chars().take(300).collect::<String>());
                 }
-                let (mut buf, mut stream) = (vec![], r.bytes_stream());
-                while let Some(chunk) = stream.next().await {
-                    buf.extend_from_slice(&chunk?);
-                    while let Some(p) = buf.iter().position(|&c| c == b'\n') {
-                        let line: Vec<u8> = buf.drain(..=p).collect();
-                        let Some(v) = crate::vision::sse_json(&line) else { continue };
-                        if v["type"] == "response.completed" {
-                            let r = &v["response"];
-                            me.keep(number, &r["id"], r["output"].as_array().cloned().unwrap_or_default(), std::mem::take(&mut said));
-                        }
-                        // nobody waits for it any more: that also ends the request
-                        if tx.send(v).is_err() {
-                            return Ok(());
-                        }
+                let mut answer = Events::of(r);
+                while let Some(v) = answer.next().await? {
+                    if v["type"] == "response.completed" {
+                        let r = &v["response"];
+                        me.keep(number, &r["id"], r["output"].as_array().cloned().unwrap_or_default(), std::mem::take(&mut said), &talk);
+                    }
+                    // nobody waits for it any more: that also ends the request
+                    if tx.send(v).is_err() {
+                        break;
                     }
                 }
                 anyhow::Ok(())
@@ -414,12 +411,12 @@ impl Line {
 
     /// This answer can be gone on from. All of it belongs to the conversation: DeepSeek turns down a request without the thoughts that
     /// led to an earlier step.
-    fn keep(&self, number: u64, id: &Value, answer: Vec<Value>, mut said: Vec<Arc<str>>) {
+    fn keep(&self, number: u64, id: &Value, answer: Vec<Value>, mut said: Vec<Arc<str>>, talk: &Talk) {
         let Some(id) = id.as_str() else { return };
         said.extend(answer.into_iter().map(|i| i.to_string().into()));
         let mut s = self.state.lock().unwrap();
         if s.number == number {
-            s.told.push_back((id.into(), said));
+            s.told.push_back((id.into(), said, talk.clone()));
             if s.told.len() > KEPT {
                 s.told.pop_front();
             }
